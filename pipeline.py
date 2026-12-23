@@ -9,7 +9,7 @@ import numpy as np
 from gs_pipeline import optimization as opt_util
 from gs_pipeline.dataset import read_point_cloud, prepare_dataset, capture_views, half_fov_horizontal
 from gs_pipeline.evaluation import compression_ratio, evaluate, gaussian_count, point_count, gaussian_bytes
-from gs_pipeline.gs_runner import train_gaussians, prune_gaussians, add_gaussians, clean_iteration
+from gs_pipeline.gs_runner import train_gaussians, prune_gaussians, add_gaussians, replace_gaussians, clean_iteration
 from gs_pipeline.quality import measure, stalled, print_round, print_summary
 from gs_pipeline.timing import StageTimer
 
@@ -26,6 +26,11 @@ def main():
     parser.add_argument("--ratio_tol", type=float, default=0.01, help="r may be this much below r*.")
     parser.add_argument("--sh_degree", type=int, choices=[0, 1, 2, 3], default=3,
                     help="Max SH degree of the Gaussians.")
+    parser.add_argument("--grow", choices=["add", "replace"], default="add",
+                        help="add: new Gaussians at high-error points; replace: the Gaussians that own the "
+                             "highest-error points are replaced by children at those points (as in the LOD refine)")
+    parser.add_argument("--tag", default="", help="suffix of the work dataset and model folder (parallel runs)")
+    parser.add_argument("--out_root", help="folder for the model, default <work_root>/output")
 
     args = parser.parse_args()
     half_h = half_fov_horizontal()
@@ -34,8 +39,9 @@ def main():
 
     name = Path(args.las_file).stem
     base_dir = str(Path(args.work_root, name))
-    data_dir = f"{base_dir}_work"
-    model_path = str(Path(args.work_root, "output", f"{name}_sh{args.sh_degree}_cr{int(args.compression_ratio)}"))
+    data_dir = f"{base_dir}_work{args.tag}"
+    out_root = args.out_root or Path(args.work_root, "output")
+    model_path = str(Path(out_root, f"{name}_sh{args.sh_degree}_cr{int(args.compression_ratio)}{args.tag}"))
     timer = StageTimer(Path(model_path, "timings.json"))
 
     with timer.stage("read_point_cloud"):
@@ -111,19 +117,29 @@ def main():
         history[-1].update(n_after_prune=count, budget_frac=float(add_frac), n_views=n_views)
 
         ply_path = Path(model_path, "point_cloud", f"iteration_{checkpoint}", "point_cloud.ply")
+        error_out = Path(model_path, f"pool_error_loop{loop}.npz") if args.grow == "replace" else None
         with timer.stage("optimize", loop=loop):
             new_poses, picked = opt_util.optimize(model_path, method_dir, ply_path,
                                                   args.error_metric, budget_frac=add_frac, n_views=n_views,
-                                                  stride=2, seed=loop, radius_ratio=0.05)
+                                                  stride=2, seed=loop, radius_ratio=0.05, error_out=error_out)
 
         shutil.rmtree(method_dir / args.error_metric, ignore_errors=True)
         shutil.copy(method_dir / "scores.json", Path(model_path, f"scores_loop{loop}.json"))
         shutil.rmtree(method_dir, ignore_errors=True)
 
-        indices_path = Path(model_path, f"add_idx_loop{loop}.npy")
-        np.save(indices_path, picked)
-        with timer.stage("add_gaussians", loop=loop, n_added=int(len(picked))):
-            add_gaussians(checkpoint, model_path, indices_path)
+        if args.grow == "replace":
+            budget = int(add_frac * count)
+            stats = Path(model_path, f"replace_loop{loop}.json")
+            with timer.stage("replace_gaussians", loop=loop, budget=budget):
+                replace_gaussians(checkpoint, model_path, error_out, budget, seed=loop, stats=stats)
+            if stats.exists():
+                history[-1]["replace"] = json.loads(stats.read_text())
+            error_out.unlink(missing_ok=True)
+        else:
+            indices_path = Path(model_path, f"add_idx_loop{loop}.npy")
+            np.save(indices_path, picked)
+            with timer.stage("add_gaussians", loop=loop, n_added=int(len(picked))):
+                add_gaussians(checkpoint, model_path, indices_path)
 
         if new_poses:
             with timer.stage("capture_views", loop=loop, n_views=len(new_poses)):

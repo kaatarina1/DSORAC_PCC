@@ -10,9 +10,29 @@ import numpy as np
 from gs_pipeline.config import FOV, W, H, REPO_ROOT
 
 
-def run_capture(*args):
+# Layer masks applied to every capture (None or "sam"). Set once by the caller (lod_pipeline.py --layer_masks)
+# instead of being passed through every capture function.
+LAYER_MASKS = None
+LAYER_MASK_ENV = "sam2"
+
+
+def run_capture(out, *args):
     # "deno task capture" is defined in deno.json, so it has to run from the repo root
-    subprocess.run(["deno", "task", "capture", *map(str, args)], check=True, cwd=REPO_ROOT)
+    dump = ["--dumpLayers=1"] if LAYER_MASKS else []
+    subprocess.run(["deno", "task", "capture", str(out), *map(str, args), *dump], check=True, cwd=REPO_ROOT)
+    if LAYER_MASKS:
+        apply_layer_masks(out, LAYER_MASKS)
+
+
+def apply_layer_masks(out, method):
+    # Masks every depth layer of the images just captured into <out> and re-composites them
+    # (gs_pipeline/layer_masks.py). Runs in its own env because SAM2 needs a newer torch.
+    if method != "sam":
+        raise ValueError(f"unknown layer mask method {method!r}")
+    conda = os.environ.get("CONDA_EXE", "conda")
+    subprocess.run([conda, "run", "-n", LAYER_MASK_ENV, "--no-capture-output",
+                    "python", "-m", "gs_pipeline.layer_masks", str(Path(out).resolve())],
+                   check=True, cwd=REPO_ROOT)
 
 
 def radius_ratio(data_dir, ratios_for_new):
@@ -101,95 +121,90 @@ def half_fov_horizontal():
     return np.arctan(np.tan(np.deg2rad(FOV / 2)) * W / H)
 
 
-def generate_dataset(path, out, alpha, positions, bb_min, bb_max, sampling_rate):
-    # capture.js appends to an existing dataset, so start from an empty folder
-    if Path(out).exists():
-        shutil.rmtree(out, ignore_errors=True)
-    out = Path(out).resolve()
-    path = Path(path).resolve()
-
+def scene_layout(positions, bb_min, bb_max, alpha, force_terrain=False):
+    """Where generate_dataset puts its cameras: the main target and radius h (whole scene in view), whether it is
+    an object (full sphere) or a terrain-like scene (hemisphere + 4 quadrant hemispheres), and the quadrants
+    as dicts {target, radius, ratio, signs (i, j), centre (cx, cz)}. Shared with the LOD pipeline.
+    force_terrain: always hemisphere + quadrants (subtiles of an aerial tile, which can look like objects)."""
     V = voxel_centroids(positions, 0.01 * (bb_max - bb_min).max())
 
     mean = V.mean(axis=0)
     cov = np.cov((V - mean).T)
     eigvals, _ = np.linalg.eigh(cov)
     eigvals = eigvals[::-1]
-
     s = np.sqrt(eigvals)
     planarity = (s[1] - s[2]) / s[0]
     sphericity = s[2] / s[0]
 
     centroid = V.mean(axis=0)
     cx, cz = centroid[0], centroid[2]
-    target = [cx, centroid[1], cz]
-
+    target = np.array([cx, centroid[1], cz])
     R = np.linalg.norm(V - target, axis=1).max()
     h = R / np.sin(alpha)
     span = min(bb_max[0] - bb_min[0], bb_max[2] - bb_min[2])
+    layout = {"full_sphere": bool(planarity < sphericity and not force_terrain), "target": target, "h": float(h),
+              "planarity": float(planarity), "sphericity": float(sphericity), "quadrants": []}
+    if layout["full_sphere"]:
+        return layout
 
-    print(planarity, sphericity)
-    if planarity < sphericity:
-        run_capture(
-            out,
-            f"--lasFile={path}",
-            f"--width={W}",
-            f"--height={H}",
-            f"--targetX={target[0]}",
-            f"--targetY={target[1]}",
-            f"--targetZ={target[2]}",
-            "--noCams=250",
-            f"--radius={h}",
-            "--fullSphera=1",
-            "--radiusRatio=1",
-            f"--samplingRate={sampling_rate}",
-        )
-        radius_ratio(out, lambda n: [1.0] * n)
+    floor = floor_height(V, cx, cz, span / 4) + 0.02 * (bb_max[1] - bb_min[1])
+    layout["target"] = np.array([cx, floor, cz])
+    # Quadrants around the centroid, each target is the centroid of the points in that quadrant
+    for i in [1, -1]:
+        for j in [1, -1]:
+            in_quad = (i * (V[:, 0] - cx) >= 0) & (j * (V[:, 2] - cz) >= 0)
+            if not in_quad.any():
+                continue
+            Q = V[in_quad]
+            tx, tz = Q[:, [0, 2]].mean(axis=0)
+            ty = floor_height(V, tx, tz, span / 8) + 0.02 * (bb_max[1] - bb_min[1])
+            tq = np.array([tx, ty, tz])
+            Rq = np.linalg.norm(Q - tq, axis=1).max()
+            hq = max(Rq / np.sin(alpha), 0.25 * h)
+            layout["quadrants"].append({"target": tq, "radius": float(hq), "ratio": float(hq / h),
+                                        "signs": (i, j), "centre": (float(cx), float(cz))})
+    return layout
+
+
+def in_quadrant(xyz, quadrant):
+    i, j = quadrant["signs"]
+    cx, cz = quadrant["centre"]
+    return (i * (xyz[:, 0] - cx) >= 0) & (j * (xyz[:, 2] - cz) >= 0)
+
+
+def capture_sphere(las_file, out, target, radius, n_cams, full_sphere, ratio, sampling_rate):
+    # Fibonacci (hemi)sphere of n_cams cameras looking at target; appends if out already holds a dataset
+    run_capture(
+        Path(out).resolve(),
+        f"--lasFile={Path(las_file).resolve()}",
+        f"--width={W}",
+        f"--height={H}",
+        f"--targetX={target[0]}",
+        f"--targetY={target[1]}",
+        f"--targetZ={target[2]}",
+        f"--noCams={n_cams}",
+        f"--radius={radius}",
+        *(["--fullSphera=1"] if full_sphere else []),
+        f"--radiusRatio={ratio}",
+        f"--samplingRate={sampling_rate}",
+    )
+    radius_ratio(out, lambda n: [ratio] * n)
+
+
+def generate_dataset(path, out, alpha, positions, bb_min, bb_max, sampling_rate):
+    # capture.js appends to an existing dataset, so start from an empty folder
+    if Path(out).exists():
+        shutil.rmtree(out, ignore_errors=True)
+    out = Path(out).resolve()
+
+    layout = scene_layout(positions, bb_min, bb_max, alpha)
+    print(layout["planarity"], layout["sphericity"])
+    if layout["full_sphere"]:
+        capture_sphere(path, out, layout["target"], layout["h"], 250, True, 1.0, sampling_rate)
     else:
-        floor = floor_height(V, cx, cz, span / 4)
-        floor += 0.02 * (bb_max[1] - bb_min[1])
-        target = [cx, floor, cz]
-        run_capture(
-            out,
-            f"--lasFile={path}",
-            f"--width={W}",
-            f"--height={H}",
-            f"--targetX={target[0]}",
-            f"--targetY={target[1]}",
-            f"--targetZ={target[2]}",
-            "--noCams=200",
-            f"--radius={h}",
-            "--radiusRatio=1",
-            f"--samplingRate={sampling_rate}",
-        )
-        radius_ratio(out, lambda n: [1.0] * n)
-        # Quadrants around the centroid, each target is the centroid of the points in that quadrant
-        for i in [1, -1]:
-            for j in [1, -1]:
-                in_quad = (i * (V[:, 0] - cx) >= 0) & (j * (V[:, 2] - cz) >= 0)
-                if not in_quad.any():
-                    continue
-                Q = V[in_quad]
-                tx, tz = Q[:, [0, 2]].mean(axis=0)
-                ty = floor_height(V, tx, tz, span / 8)
-                ty += 0.02 * (bb_max[1] - bb_min[1])
-                tq = np.array([tx, ty, tz])
-                Rq = np.linalg.norm(Q - tq, axis=1).max()
-                hq = max(Rq / np.sin(alpha), 0.25 * h)
-                ratio = hq / h
-                run_capture(
-                    out,
-                    f"--lasFile={path}",
-                    f"--width={W}",
-                    f"--height={H}",
-                    f"--targetX={tx}",
-                    f"--targetY={ty}",
-                    f"--targetZ={tz}",
-                    "--noCams=200",
-                    f"--radius={hq}",
-                    f"--radiusRatio={ratio}",
-                    f"--samplingRate={sampling_rate}",
-                )
-                radius_ratio(out, lambda n: [ratio] * n)
+        capture_sphere(path, out, layout["target"], layout["h"], 200, False, 1.0, sampling_rate)
+        for q in layout["quadrants"]:
+            capture_sphere(path, out, q["target"], q["radius"], 200, False, q["ratio"], sampling_rate)
 
 
 def prepare_dataset(las_file, base_dir, work_dir, alpha, xyz, rgb, bb_min, bb_max, sampling_rate, regenerate=False):

@@ -75,6 +75,24 @@ def prune_gaussians(checkpoint, model_path, size_factor=(0.05, 2), min_opacity=0
     )
 
 
+def replace_gaussians(checkpoint, model_path, pool_error_path, budget, seed=0, stats=None, max_children=8):
+    checkpoint_path = f"{model_path}/chkpnt{checkpoint}.pth"
+    ply_path = f"{model_path}/point_cloud/iteration_{checkpoint}/point_cloud.ply"
+    run_in_gs_env(
+        GS_UTILS / "replace_gaussians.py",
+        "--checkpoint", checkpoint_path,
+        "--out_checkpoint", checkpoint_path,
+        "--ply", ply_path,
+        "--points", f"{model_path}/points.npy",
+        "--colors", f"{model_path}/colors.npy",
+        "--pool_error", pool_error_path,
+        "--budget", int(budget),
+        "--max_children", max_children,
+        "--seed", seed,
+        *(["--stats", stats] if stats else []),
+    )
+
+
 def add_gaussians(checkpoint, model_path, indices_path):
     checkpoint_path = f"{model_path}/chkpnt{checkpoint}.pth"
     ply_path = f"{model_path}/point_cloud/iteration_{checkpoint}/point_cloud.ply"

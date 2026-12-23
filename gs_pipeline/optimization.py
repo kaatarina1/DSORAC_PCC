@@ -161,7 +161,7 @@ def look_at(cam_pos, target, up=np.array([0, 1, 0])):
     return R, -R @ cam_pos
 
 def candidate_views(P, normals, E, K, width, height, cameras, tree, pct=90, eps=0.05, 
-                    min_samples=20, d_minmax=(5.0, 10.0), margin=2.0, k = 5):
+                    min_samples=20, d_minmax=(5.0, 200.0), margin=2.0, k = 5):
     hi = np.where(E > np.percentile(E, pct))[0]
     log(f"DBSCAN on {len(hi)} high-error points (eps {eps:.4f})")
     labels = DBSCAN(eps=eps, min_samples=min_samples, n_jobs=-1).fit_predict(P[hi])
@@ -243,7 +243,10 @@ def importance_sample(E, n, alpha=0.02, gamma=2.0, rng=None):
 
 
 def optimize(model_path, method_dir, ply_path, metric, budget_frac=0.05, n_views=5,
-             alpha=0.01, cover_k=2.0, stride=1, radius_ratio=0.25, seed=0):
+             alpha=0.01, cover_k=2.0, stride=1, radius_ratio=0.25, seed=0, cameras_path=None, error_out=None):
+    # cameras_path: cameras.json in the order of the error maps, default <model_path>/cameras.json
+    # error_out: instead of picking points to add, save the seen points (rows of points.npy) and their error
+    #            there (npz with pool, error) for replace_gaussians.py; picked is then empty
     global _t0
     _t0 = time.perf_counter()
 
@@ -258,23 +261,32 @@ def optimize(model_path, method_dir, ply_path, metric, budget_frac=0.05, n_views
     log(f"loaded {len(P_all)} points, using {len(P)} (stride {stride}), normals: {N_all is not None}")
 
     tree = cKDTree(P_all)
-    spacing = np.median(tree.query(P_all[::100], k=2)[0][:, 1])
+    # distance to the nearest distinct neighbour (some clouds, e.g. ljubljana_3, hold many duplicate points,
+    # which made the median of the plain nearest-neighbour distance 0 and DBSCAN's eps invalid)
+    d = tree.query(P_all[::100], k=16, workers=-1)[0][:, 1:]
+    d = np.where(d > 0, d, np.inf).min(1)
+    spacing = float(np.median(d[np.isfinite(d)]))
     log(f"point spacing {spacing:.4f}")
-    cameras = load_cameras(Path(model_path, "cameras.json"))
+    cameras = load_cameras(cameras_path or Path(model_path, "cameras.json"))
     log(f"{len(cameras)} cameras")
 
     E, C = compute_point_error(P, normals, cameras, method_dir, metric)
     seen = np.where(C > 0)[0]
     log(f"error done: {len(seen)} of {len(P)} points seen")
 
-    gauss_xyz = read_ply_xyz(ply_path)
-    budget = int(budget_frac * len(gauss_xyz))
-    log(f"{len(gauss_xyz)} Gaussians, budget {budget}")
-    cand = seen[uncovered_mask(P[seen], gauss_xyz, spacing, cover_k)]
-    log(f"{len(cand)} uncovered candidates")
-    rng = np.random.default_rng(seed)
-    picked = sub[cand[importance_sample(E[cand], budget, alpha, rng=rng)]]
-    log(f"picked {len(picked)} points")
+    if error_out is not None:
+        np.savez(error_out, pool=sub[seen], error=E[seen])
+        picked, cand = np.zeros(0, dtype=np.int64), seen
+        log(f"saved the error of {len(seen)} seen points to {error_out}")
+    else:
+        gauss_xyz = read_ply_xyz(ply_path)
+        budget = int(budget_frac * len(gauss_xyz))
+        log(f"{len(gauss_xyz)} Gaussians, budget {budget}")
+        cand = seen[uncovered_mask(P[seen], gauss_xyz, spacing, cover_k)]
+        log(f"{len(cand)} uncovered candidates")
+        rng = np.random.default_rng(seed)
+        picked = sub[cand[importance_sample(E[cand], budget, alpha, rng=rng)]]
+        log(f"picked {len(picked)} points")
 
     K, _, _, width, height = cameras[0]
     Ns = None if normals is None else normals[seen]

@@ -62,6 +62,8 @@ def main():
                    help="added to eye and target, to correct a config made for a differently centred LAS")
     p.add_argument("--sh_degree", type=int, default=3)
     p.add_argument("--white_background", action="store_true")
+    p.add_argument("--lod", nargs="?", const="blend", default=None,
+                   help="render <model_path>/lod_state.pth instead of the PLY: blend (default), finest or a cut level")
     a = p.parse_args()
 
     with open(a.config) as f:
@@ -70,7 +72,14 @@ def main():
     gt_dir = Path(a.config).parent
     os.makedirs(out_dir, exist_ok=True)
 
-    gaussians, it = load_gaussians(a.model_path, a.iteration, a.sh_degree)
+    lod_state = None
+    if a.lod:
+        import lod_tree as lt
+        lod_state = lt.load_state(Path(a.model_path, "lod_state.pth"))
+        lod_mode = a.lod if a.lod in ("blend", "finest") else int(a.lod)
+        gaussians, it = None, f"lod_{a.lod}"
+    else:
+        gaussians, it = load_gaussians(a.model_path, a.iteration, a.sh_degree)
     pipe = argparse.Namespace(convert_SHs_python=False, compute_cov3D_python=False, debug=False, antialiasing=False)
     bg = torch.tensor([1., 1., 1.] if a.white_background else [0., 0., 0.], device="cuda")
     offset = np.array(a.offset)
@@ -81,6 +90,25 @@ def main():
             w, h = Image.open(gt_dir / cam["gt"]).size
             if "evalWidth" in cfg:   # render (and compare) smaller than the GT, keeping its aspect
                 w, h = cfg["evalWidth"], round(h * cfg["evalWidth"] / w)
+            if lod_state is not None:   # one LOD selection per view, from its eye and pixel density
+                eye = torch.tensor(np.add(cam["eye"], offset) if projection != "ORTHOGRAPHIC" else
+                                   np.add([cam.get("panX", 0), 1e4, cam.get("panZ", 0)], offset), dtype=torch.float32, device="cuda")
+                if projection == "SPHERICAL":
+                    focal = w / (2 * math.pi)
+                elif projection == "ORTHOGRAPHIC":
+                    aspect = cfg["canvasWidth"] / cfg["canvasHeight"]   # same half extent as make_ortho_topdown_camera
+                    half_h = cam["zoom"] if aspect > 1 else cam["zoom"] / aspect
+                    focal = h * 1e4 / (2 * half_h)
+                else:
+                    focal = h / (2 * math.tan(math.radians(cam.get("fovDeg", 45)) / 2))
+                if lod_mode == "blend":
+                    weights = lt.blend_weights(lod_state, eye, focal)
+                elif lod_mode == "finest":
+                    weights = lt.finest_mask(lod_state).float()
+                else:
+                    weights = lt.cut_weights(lod_state, lod_mode)
+                gaussians, _ = lt.view_model(lod_state, weights, active_sh_degree=a.sh_degree)
+                print(f"{cam['id']}: LOD {a.lod} draws {gaussians.get_xyz.shape[0]} of {lod_state['xyz'].shape[0]} Gaussians")
             if projection == "SPHERICAL":
                 # Cube faces span 120 deg (overlapping, so the seams are blended), this keeps the panorama's pixel density
                 img = render_panorama(gaussians, np.add(cam["eye"], offset), cam.get("yawDeg", 0.0), w, h,
