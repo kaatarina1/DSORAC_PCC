@@ -178,11 +178,13 @@ def look_at(cam_pos, target, up=np.array([0, 1, 0])):
     return R, -R @ cam_pos
 
 def candidate_views(P, normals, E, K, width, height, cameras, tree, pct=90, eps=0.05, 
-                    min_samples=20, d_minmax=(5.0, 200.0), margin=2.0, k = 5):
+                    min_samples=20, d_minmax=(5.0, 200.0), margin=2.0, k = 5, debug=None):
     hi = np.where(E > np.percentile(E, pct))[0]
     log(f"DBSCAN on {len(hi)} high-error points (eps {eps:.4f})")
     labels = DBSCAN(eps=eps, min_samples=min_samples, n_jobs=-1).fit_predict(P[hi])
     log(f"{len(set(labels) - {-1})} clusters, {(labels == -1).sum()} noise points")
+    if debug is not None:   # only for the pipeline video (optimize(viz_dir=...)), does not change the result
+        debug["hi"], debug["labels"] = hi, labels
     fov = 2 * np.arctan(min(width / (2 * K[0, 0]), height / (2 * K[1, 1])))
     ids, inv = np.unique(labels[labels >= 0], return_inverse=True)
     mass = np.bincount(inv, weights=E[hi][labels >= 0])
@@ -259,8 +261,27 @@ def importance_sample(E, n, alpha=0.02, gamma=2.0, rng=None):
     return np.argpartition(-keys, n)[:n]
 
 
+def save_viz(viz_dir, n_points, sub, seen, E, C, debug, cands, chosen, picked, spacing):
+    """Snapshot of one optimize() call for scripts/make_pipeline_video.py. All indices are into the full
+    point cloud (points.npy / read_point_cloud order); E and C are NaN / 0 for points skipped by the stride."""
+    viz_dir = Path(viz_dir)
+    viz_dir.mkdir(parents=True, exist_ok=True)
+    E_full = np.full(n_points, np.nan, dtype=np.float32)
+    E_full[sub] = E
+    C_full = np.zeros(n_points, dtype=np.float32)
+    C_full[sub] = C
+    np.save(viz_dir / "E.npy", E_full)
+    np.save(viz_dir / "C.npy", C_full)
+    np.save(viz_dir / "hi_idx.npy", sub[seen[debug["hi"]]].astype(np.int64))   # hi indexes P[seen]
+    np.save(viz_dir / "hi_labels.npy", debug["labels"].astype(np.int32))
+    np.save(viz_dir / "picked.npy", np.asarray(picked, dtype=np.int64))
+    views = lambda vs: [{"eye": np.asarray(pos).tolist(), "target": np.asarray(c).tolist()} for pos, c, _, _ in vs]
+    (viz_dir / "views.json").write_text(json.dumps(
+        {"spacing": float(spacing), "candidates": views(cands), "chosen": views(chosen)}, indent=2))
+
+
 def optimize(model_path, method_dir, ply_path, metric, budget_frac=0.05, n_views=5,
-             alpha=0.01, cover_k=2.0, stride=1, radius_ratio=0.25, seed=0):
+             alpha=0.01, cover_k=2.0, stride=1, radius_ratio=0.25, seed=0, viz_dir=None):
     global _t0
     _t0 = time.perf_counter()
 
@@ -297,9 +318,13 @@ def optimize(model_path, method_dir, ply_path, metric, budget_frac=0.05, n_views
 
     K, _, _, width, height = cameras[0]
     Ns = None if normals is None else normals[seen]
-    cands = candidate_views(P[seen], Ns, E[seen], K, width, height, cameras, tree, eps=5*spacing*stride, k=n_views)
+    debug = {} if viz_dir is not None else None
+    cands = candidate_views(P[seen], Ns, E[seen], K, width, height, cameras, tree, eps=5*spacing*stride, k=n_views,
+                            debug=debug)
     chosen = greedy_select(P[seen], Ns, E[seen], K, width, height, cands, k=n_views)
     new_poses = [(pos, c, radius_ratio) for pos, c, _, _ in chosen]
+    if viz_dir is not None:
+        save_viz(viz_dir, len(P_all), sub, seen, E, C, debug, cands, chosen, picked, spacing)
 
     print(f"spacing={spacing:.4f} seen={len(seen)} uncovered={len(cand)} "
           f"picked={len(picked)} clusters={len(cands)} views={len(new_poses)}")

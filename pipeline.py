@@ -13,6 +13,7 @@ from gs_pipeline.gs_runner import (train_gaussians, prune_gaussians, add_gaussia
                                   backup_iteration, restore_iteration)
 from gs_pipeline.quality import measure, stalled, print_round, print_summary, gt_score
 from gs_pipeline.timing import StageTimer
+from gs_pipeline import viz
 
 
 def main():
@@ -44,8 +45,13 @@ def main():
                         help="Baseline: one pruning step to the target count, then one training run, no loop.")
     parser.add_argument("--one_shot_iterations", type=int, default=3_000,
                         help="With --one_shot: training iterations after the pruning step (default: one loop round).")
+    # Off by default: only extra copies into <model>/viz, the run itself is unchanged
+    parser.add_argument("--save_viz", action="store_true",
+                        help="Save snapshots of every stage into <model>/viz for scripts/make_pipeline_video.py.")
 
     args = parser.parse_args()
+    if args.save_viz and args.one_shot:
+        parser.error("--save_viz is only supported for the loop, not with --one_shot")
     half_h = half_fov_horizontal()
 
     gs_bytes = gaussian_bytes(args.sh_degree)
@@ -76,8 +82,15 @@ def main():
                         layer_masks=args.layer_masks)
 
     checkpoint = 17_000
+    viz_dir = Path(model_path, "viz") if args.save_viz else None
+    viz_iterations = viz.VIZ_TRAIN_ITERATIONS if args.save_viz else []
     with timer.stage("train_initial", iterations=checkpoint):
-        train_gaussians(model_path, data_dir, checkpoint, iterations=[checkpoint], sh_degree=args.sh_degree)
+        train_gaussians(model_path, data_dir, checkpoint, iterations=[*viz_iterations, checkpoint],
+                        sh_degree=args.sh_degree)
+    if viz_dir is not None:
+        viz.save_initial(viz_dir, model_path, viz_iterations)
+        # the video shows which parts of the loop were on (--no_new_views / --no_new_points / --layer_masks)
+        (viz_dir / "run_args.json").write_text(json.dumps(vars(args), indent=2))
 
     np.save(Path(model_path, "points.npy"), xyz)
     np.save(Path(model_path, "colors.npy"), rgb.astype(np.float32))
@@ -149,6 +162,12 @@ def main():
             history[-1]["gt"] = gt_last["mean"]
         print_round(history[-1], args.error_metric)
 
+        round_dir = None
+        if viz_dir is not None:
+            round_dir = viz_dir / f"round_{loop}"
+            viz.snapshot_ply(model_path, checkpoint, round_dir / "trained.ply")
+            viz.save_error_view(round_dir, model_path, method_dir, data_dir, args.error_metric, base_names)
+
         # If this checkpoint already meets the compression target, it is a valid result: keep an untouched copy,
         # so it can be returned when the next loop makes the GT metric worse.
         # Only with --keep_rule; keep_previous also gates the restore after training below.
@@ -178,12 +197,14 @@ def main():
                 n_views = 30
 
         history[-1].update(n_after_prune=count, budget_frac=float(add_frac), n_views=n_views)
+        if round_dir is not None:
+            viz.snapshot_ply(model_path, checkpoint, round_dir / "pruned.ply")
 
         ply_path = Path(model_path, "point_cloud", f"iteration_{checkpoint}", "point_cloud.ply")
         with timer.stage("optimize", loop=loop):
             new_poses, picked = opt_util.optimize(model_path, method_dir, ply_path,
                                                   args.error_metric, budget_frac=add_frac, n_views=n_views,
-                                                  stride=2, seed=loop, radius_ratio=0.05)
+                                                  stride=2, seed=loop, radius_ratio=0.05, viz_dir=round_dir)
 
         shutil.rmtree(method_dir / args.error_metric, ignore_errors=True)
         shutil.copy(method_dir / "scores.json", Path(model_path, f"scores_loop{loop}.json"))
@@ -194,6 +215,8 @@ def main():
         if not args.no_new_points:
             with timer.stage("add_gaussians", loop=loop, n_added=int(len(picked))):
                 add_gaussians(checkpoint, model_path, indices_path)
+            if round_dir is not None:
+                viz.snapshot_ply(model_path, checkpoint, round_dir / "added.ply")
 
         if new_poses and not args.no_new_views:
             with timer.stage("capture_views", loop=loop, n_views=len(new_poses)):
@@ -236,6 +259,8 @@ def main():
             reason = f"Max iteration reached - achieved compression {r}"
             break
 
+    if viz_dir is not None:
+        viz.snapshot_ply(model_path, checkpoint, viz_dir / "final.ply")
     Path(model_path, f"chkpnt{checkpoint}.pth").unlink(missing_ok=True)
     shutil.rmtree(Path(model_path, "previous_model"), ignore_errors=True)
     for f in ["points.npy", "colors.npy", "normals.npy", *Path(model_path).glob("add_idx_loop*.npy"),
